@@ -23,8 +23,8 @@ func main() {
 	// ReverseProxy does the actual forwarding. Rewrite runs once per request;
 	// SetURL points it at the upstream (scheme, host, and Host header).
 	proxy := &httputil.ReverseProxy{
-		Rewrite: func(r *httputil.ProxyRequest) {
-			r.SetURL(upstream)
+		Rewrite: func(req *httputil.ProxyRequest) {
+			req.SetURL(upstream)
 		},
 	}
 
