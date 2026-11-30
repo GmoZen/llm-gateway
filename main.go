@@ -15,7 +15,7 @@ func main() {
 	listenAddr := envOrDefault("LISTEN_ADDR", "localhost:8080")
 	upstreamURL := envOrDefault("UPSTREAM_URL", "https://api.anthropic.com")
 
-	upstream, err := url.Parse(upstreamURL)
+	upstreamParsedURL, err := url.Parse(upstreamURL)
 	if err != nil {
 		log.Fatalf("invalid UPSTREAM_URL %q: %v", upstreamURL, err)
 	}
@@ -24,14 +24,14 @@ func main() {
 	// SetURL points it at the upstream (scheme, host, and Host header).
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(req *httputil.ProxyRequest) {
-			req.SetURL(upstream)
+			req.SetURL(upstreamParsedURL)
 		},
 	}
 
 	mux := http.NewServeMux()
 	mux.Handle("/v1/", logRequests(proxy))
 
-	log.Printf("gateway listening on %s, forwarding /v1/ to %s", listenAddr, upstream)
+	log.Printf("gateway listening on %s, forwarding /v1/ to %s", listenAddr, upstreamParsedURL)
 	log.Fatal(http.ListenAndServe(listenAddr, mux))
 }
 
