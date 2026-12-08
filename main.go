@@ -1,65 +1,46 @@
-// Listens locally, forwards every /v1/ request to one upstream LLM API
-// (Anthropic for now), and logs each request. Standard library only.
+// The LLM gateway's "brain": an Envoy External Processing (ext_proc) service.
+//
+// Envoy (envoy/envoy.yaml) accepts client traffic, routes it to LLM providers,
+// and fails over between them. For every HTTP request it also opens a gRPC
+// stream to this service and sends us each phase of the request, waiting for
+// our answer before it continues. We use those phases to:
+//
+//   - request headers:  require x-api-key and check the key's token budget
+//   - request body:     read the model and whether the client wants streaming
+//   - response headers: read the status; skip the body phase if we won't need it
+//   - response body:    read token usage and charge it to the key
 package main
 
 import (
 	"log"
-	"net/http"
-	"net/http/httputil"
-	"net/url"
+	"net"
 	"os"
-	"time"
+	"strconv"
+
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"google.golang.org/grpc"
 )
 
 func main() {
-	listenAddr := envOrDefault("LISTEN_ADDR", "localhost:8080")
-	upstreamURL := envOrDefault("UPSTREAM_URL", "https://api.anthropic.com")
+	// Must match the ext_proc cluster address in envoy/envoy.yaml.
+	listenAddr := envOrDefault("LISTEN_ADDR", "127.0.0.1:50051")
 
-	upstreamParsedURL, err := url.Parse(upstreamURL)
+	tokensPerMinute, err := strconv.Atoi(envOrDefault("TOKENS_PER_MINUTE", "20000"))
+	if err != nil || tokensPerMinute <= 0 {
+		log.Fatal("TOKENS_PER_MINUTE must be a positive integer")
+	}
+
+	listener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		log.Fatalf("invalid UPSTREAM_URL %q: %v", upstreamURL, err)
+		log.Fatalf("listen on %s: %v", listenAddr, err)
 	}
 
-	// ReverseProxy does the actual forwarding. Rewrite runs once per request;
-	// SetURL points it at the upstream (scheme, host, and Host header).
-	proxy := &httputil.ReverseProxy{
-		Rewrite: func(req *httputil.ProxyRequest) {
-			req.SetURL(upstreamParsedURL)
-		},
-	}
+	grpcServer := grpc.NewServer()
+	extprocv3.RegisterExternalProcessorServer(grpcServer, newExtProcServer(newTokenLimiter(tokensPerMinute)))
 
-	mux := http.NewServeMux()
-	mux.Handle("/v1/", logRequests(proxy))
-
-	log.Printf("gateway listening on %s, forwarding /v1/ to %s", listenAddr, upstreamParsedURL)
-	log.Fatal(http.ListenAndServe(listenAddr, mux))
-}
-
-// logRequests wraps a handler and logs method, path, status, and duration.
-func logRequests(nextHandler http.Handler) http.Handler {
-	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		start := time.Now()
-		rec := &statusRecorder{ResponseWriter: writer, status: http.StatusOK}
-		nextHandler.ServeHTTP(rec, request)
-		log.Printf("%s %s -> %d (%s)", request.Method, request.URL.Path, rec.status, time.Since(start).Round(time.Millisecond))
-	})
-}
-
-// statusRecorder captures the status code the proxy writes, so we can log it.
-type statusRecorder struct {
-	http.ResponseWriter
-	status int
-}
-
-func (s *statusRecorder) WriteHeader(code int) {
-	s.status = code
-	s.ResponseWriter.WriteHeader(code)
-}
-
-// Unwrap lets the proxy reach the original ResponseWriter, e.g. to flush
-// streamed responses immediately.
-func (s *statusRecorder) Unwrap() http.ResponseWriter {
-	return s.ResponseWriter
+	log.Printf("ext_proc service listening on %s", listenAddr)
+	log.Printf("token limit: %d tokens/minute per API key", tokensPerMinute)
+	log.Fatal(grpcServer.Serve(listener))
 }
 
 func envOrDefault(key, defaultVal string) string {

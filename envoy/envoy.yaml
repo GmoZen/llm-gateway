@@ -1,0 +1,161 @@
+# LLM gateway: Envoy handles the traffic, the Go ext_proc service (main.go)
+# makes the per-request decisions.
+#
+#   client :8080 -> [ext_proc filter -> router] -> providers (aggregate cluster)
+#                          |                         1. provider_mock      (local, 127.0.0.1:9000)
+#                          v                         2. provider_anthropic (api.anthropic.com)
+#                  ext_proc service :50051
+#
+# Run: envoy -c envoy/envoy.yaml
+
+admin:
+  address:
+    socket_address: { address: 127.0.0.1, port_value: 9901 }
+
+static_resources:
+  listeners:
+    - name: gateway
+      address:
+        socket_address: { address: 127.0.0.1, port_value: 8080 }
+      # ext_proc buffers request and response bodies, up to this limit.
+      # 32 MiB matches the Messages API's own request size limit.
+      per_connection_buffer_limit_bytes: 33554432
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: gateway
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        text_format_source:
+                          inline_string: "%REQ(:METHOD)% %REQ(:PATH)% -> %RESPONSE_CODE% (%DURATION%ms) upstream=%UPSTREAM_HOST% attempts=%UPSTREAM_REQUEST_ATTEMPT_COUNT% details=%RESPONSE_CODE_DETAILS% request_id=%REQ(X-REQUEST-ID)%\n"
+                route_config:
+                  name: llm_routes
+                  virtual_hosts:
+                    - name: llm
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/v1/" }
+                          # Ask providers for uncompressed responses so ext_proc
+                          # can read token usage from the body.
+                          request_headers_to_remove: ["accept-encoding"]
+                          route:
+                            cluster: providers
+                            # Set Host to the chosen provider (api.anthropic.com).
+                            auto_host_rewrite: true
+                            # LLM responses can take minutes; streams even longer.
+                            timeout: 600s
+                            # Failover: if a provider is unreachable, returns 5xx
+                            # (incl. Anthropic's 529 "overloaded"), or 429, retry
+                            # once on the *next* provider. previous_priorities
+                            # skips priorities already tried; in an aggregate
+                            # cluster, each child cluster is its own priority.
+                            retry_policy:
+                              retry_on: 5xx,retriable-status-codes
+                              retriable_status_codes: [429]
+                              num_retries: 1
+                              retry_priority:
+                                name: envoy.retry_priorities.previous_priorities
+                                typed_config:
+                                  "@type": type.googleapis.com/envoy.extensions.retry.priority.previous_priorities.v3.PreviousPrioritiesConfig
+                                  update_frequency: 1
+                http_filters:
+                  # Every request passes through the Go ext_proc service first.
+                  - name: envoy.filters.http.ext_proc
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+                      grpc_service:
+                        envoy_grpc: { cluster_name: ext_proc }
+                      # Max time to wait for ext_proc's answer to each phase.
+                      message_timeout: 1s
+                      # Fail closed: if ext_proc is down, reject traffic rather
+                      # than let it bypass auth and rate limiting.
+                      failure_mode_allow: false
+                      # Lets ext_proc skip the response body phase per request
+                      # (e.g. for streamed responses).
+                      allow_mode_override: true
+                      processing_mode:
+                        request_header_mode: SEND
+                        request_body_mode: BUFFERED
+                        response_header_mode: SEND
+                        response_body_mode: BUFFERED
+                        request_trailer_mode: SKIP
+                        response_trailer_mode: SKIP
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+    # The providers, in failover order. Each child cluster can have its own
+    # address, TLS settings, and (later) health checks.
+    #
+    # The mock is first so you can test everything locally without an API key.
+    # When it isn't running, every request fails over to Anthropic. For real
+    # use, reorder or remove it.
+    - name: providers
+      connect_timeout: 2s
+      lb_policy: CLUSTER_PROVIDED
+      cluster_type:
+        name: envoy.clusters.aggregate
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.clusters.aggregate.v3.ClusterConfig
+          clusters:
+            - provider_mock
+            - provider_anthropic
+
+    - name: provider_mock
+      type: STATIC
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: provider_mock
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 9000 }
+
+    - name: provider_anthropic
+      type: LOGICAL_DNS
+      dns_lookup_family: V4_PREFERRED
+      connect_timeout: 5s
+      load_assignment:
+        cluster_name: provider_anthropic
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: api.anthropic.com, port_value: 443 }
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          sni: api.anthropic.com
+          common_tls_context:
+            validation_context:
+              # macOS system CA bundle. Envoy doesn't trust any CAs by default.
+              trusted_ca: { filename: /etc/ssl/cert.pem }
+              # Also check the certificate is actually for api.anthropic.com.
+              match_typed_subject_alt_names:
+                - san_type: DNS
+                  matcher: { exact: api.anthropic.com }
+
+    # The Go ext_proc service. gRPC needs HTTP/2.
+    - name: ext_proc
+      type: STATIC
+      connect_timeout: 1s
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options: {}
+      load_assignment:
+        cluster_name: ext_proc
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 50051 }
