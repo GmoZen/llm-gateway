@@ -1,99 +1,46 @@
-// Listens locally and forwards every /v1/ request to an upstream LLM provider
-// that speaks the Anthropic Messages API. Along the way it reads the model and
-// token usage, rate limits each API key by tokens, and fails over between
-// providers. Standard library only.
+// The LLM gateway's "brain": an Envoy External Processing (ext_proc) service.
 //
-// Each request passes through this chain (like an Envoy HTTP filter chain):
+// Envoy (envoy/envoy.yaml) accepts client traffic, routes it to LLM providers,
+// and fails over between them. For every HTTP request it also opens a gRPC
+// stream to this service and sends us each phase of the request, waiting for
+// our answer before it continues. We use those phases to:
 //
-//	logRequests -> rateLimit -> inspectRequest -> proxy (failoverTransport)
+//   - request headers:  require x-api-key and check the key's token budget
+//   - request body:     read the model and whether the client wants streaming
+//   - response headers: read the status; skip the body phase if we won't need it
+//   - response body:    read token usage and charge it to the key
 package main
 
 import (
-	"encoding/json"
-	"fmt"
 	"log"
-	"net/http"
-	"net/http/httputil"
+	"net"
 	"os"
 	"strconv"
-	"strings"
+
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"google.golang.org/grpc"
 )
 
-type config struct {
-	listenAddr      string
-	providers       []provider // tried in this order
-	tokensPerMinute int        // token budget per API key
-}
-
 func main() {
-	cfg, err := loadConfig()
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	var names []string
-	for _, p := range cfg.providers {
-		names = append(names, fmt.Sprintf("%s (%s)", p.name, p.url))
-	}
-	log.Printf("gateway listening on %s", cfg.listenAddr)
-	log.Printf("providers, in failover order: %s", strings.Join(names, ", "))
-	log.Printf("token limit: %d tokens/minute per API key", cfg.tokensPerMinute)
-
-	log.Fatal(http.ListenAndServe(cfg.listenAddr, newGateway(cfg)))
-}
-
-func loadConfig() (config, error) {
-	providers, err := parseProviders(envOrDefault("PROVIDERS", "anthropic=https://api.anthropic.com"))
-	if err != nil {
-		return config{}, fmt.Errorf("PROVIDERS: %w", err)
-	}
+	// Must match the ext_proc cluster address in envoy/envoy.yaml.
+	listenAddr := envOrDefault("LISTEN_ADDR", "127.0.0.1:50051")
 
 	tokensPerMinute, err := strconv.Atoi(envOrDefault("TOKENS_PER_MINUTE", "20000"))
 	if err != nil || tokensPerMinute <= 0 {
-		return config{}, fmt.Errorf("TOKENS_PER_MINUTE must be a positive integer")
+		log.Fatal("TOKENS_PER_MINUTE must be a positive integer")
 	}
 
-	return config{
-		listenAddr:      envOrDefault("LISTEN_ADDR", "localhost:8080"),
-		providers:       providers,
-		tokensPerMinute: tokensPerMinute,
-	}, nil
-}
-
-// newGateway wires up the handler chain. Tests call it directly.
-func newGateway(cfg config) http.Handler {
-	proxy := &httputil.ReverseProxy{
-		Rewrite: func(req *httputil.ProxyRequest) {
-			// Choosing the provider happens in failoverTransport. Here we only
-			// drop Accept-Encoding so responses reach us uncompressed and we
-			// can read token usage. (Go's transport still uses gzip on the
-			// wire and decompresses it for us.)
-			req.Out.Header.Del("Accept-Encoding")
-		},
-		Transport:      newFailoverTransport(cfg.providers),
-		ModifyResponse: recordUsage,
-		ErrorHandler: func(writer http.ResponseWriter, request *http.Request, err error) {
-			log.Printf("proxy error: %v", err)
-			writeAPIError(writer, http.StatusBadGateway, "api_error", "no provider could serve the request")
-		},
+	listener, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		log.Fatalf("listen on %s: %v", listenAddr, err)
 	}
 
-	limiter := newTokenLimiter(cfg.tokensPerMinute)
+	grpcServer := grpc.NewServer()
+	extprocv3.RegisterExternalProcessorServer(grpcServer, newExtProcServer(newTokenLimiter(tokensPerMinute)))
 
-	mux := http.NewServeMux()
-	mux.Handle("/v1/", logRequests(rateLimit(limiter, inspectRequest(proxy))))
-	return mux
-}
-
-// writeAPIError replies with an error in the same JSON shape Anthropic uses,
-// so clients and SDKs handle gateway errors the same way as provider errors.
-func writeAPIError(writer http.ResponseWriter, status int, errorType, message string) {
-	writer.Header().Set("Content-Type", "application/json")
-	writer.WriteHeader(status)
-	_ = json.NewEncoder(writer).Encode(map[string]any{
-		"type":  "error",
-		"error": map[string]string{"type": errorType, "message": message},
-	})
+	log.Printf("ext_proc service listening on %s", listenAddr)
+	log.Printf("token limit: %d tokens/minute per API key", tokensPerMinute)
+	log.Fatal(grpcServer.Serve(listener))
 }
 
 func envOrDefault(key, defaultVal string) string {

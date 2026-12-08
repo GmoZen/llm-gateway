@@ -3,42 +3,9 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
-	"math"
-	"net/http"
-	"strconv"
 	"sync"
 	"time"
 )
-
-// rateLimit identifies the caller by its x-api-key header and enforces a
-// per-key token budget. It checks the budget before forwarding and charges the
-// actual tokens used after the response comes back.
-func rateLimit(limiter *tokenLimiter, nextHandler http.Handler) http.Handler {
-	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		info := requestInfoFrom(request.Context())
-
-		apiKey := request.Header.Get("x-api-key")
-		if apiKey == "" {
-			writeAPIError(writer, http.StatusUnauthorized, "authentication_error", "x-api-key header is required")
-			return
-		}
-		info.apiKeyID = keyID(apiKey)
-
-		allowed, wait := limiter.allow(info.apiKeyID)
-		if !allowed {
-			seconds := max(1, int(math.Ceil(wait.Seconds())))
-			writer.Header().Set("Retry-After", strconv.Itoa(seconds))
-			writeAPIError(writer, http.StatusTooManyRequests, "rate_limit_error",
-				fmt.Sprintf("token budget for this API key is used up; retry in %ds", seconds))
-			return
-		}
-
-		nextHandler.ServeHTTP(writer, request)
-
-		limiter.charge(info.apiKeyID, info.inputTokens+info.outputTokens)
-	})
-}
 
 // keyID returns a short fingerprint of an API key. It's safe to log and to use
 // as a map key, and the original key can't be recovered from it.
