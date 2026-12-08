@@ -1,65 +1,99 @@
-// Listens locally, forwards every /v1/ request to one upstream LLM API
-// (Anthropic for now), and logs each request. Standard library only.
+// Listens locally and forwards every /v1/ request to an upstream LLM provider
+// that speaks the Anthropic Messages API. Along the way it reads the model and
+// token usage, rate limits each API key by tokens, and fails over between
+// providers. Standard library only.
+//
+// Each request passes through this chain (like an Envoy HTTP filter chain):
+//
+//	logRequests -> rateLimit -> inspectRequest -> proxy (failoverTransport)
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httputil"
-	"net/url"
 	"os"
-	"time"
+	"strconv"
+	"strings"
 )
 
-func main() {
-	listenAddr := envOrDefault("LISTEN_ADDR", "localhost:8080")
-	upstreamURL := envOrDefault("UPSTREAM_URL", "https://api.anthropic.com")
+type config struct {
+	listenAddr      string
+	providers       []provider // tried in this order
+	tokensPerMinute int        // token budget per API key
+}
 
-	upstreamParsedURL, err := url.Parse(upstreamURL)
+func main() {
+	cfg, err := loadConfig()
 	if err != nil {
-		log.Fatalf("invalid UPSTREAM_URL %q: %v", upstreamURL, err)
+		log.Fatal(err)
 	}
 
-	// ReverseProxy does the actual forwarding. Rewrite runs once per request;
-	// SetURL points it at the upstream (scheme, host, and Host header).
+	var names []string
+	for _, p := range cfg.providers {
+		names = append(names, fmt.Sprintf("%s (%s)", p.name, p.url))
+	}
+	log.Printf("gateway listening on %s", cfg.listenAddr)
+	log.Printf("providers, in failover order: %s", strings.Join(names, ", "))
+	log.Printf("token limit: %d tokens/minute per API key", cfg.tokensPerMinute)
+
+	log.Fatal(http.ListenAndServe(cfg.listenAddr, newGateway(cfg)))
+}
+
+func loadConfig() (config, error) {
+	providers, err := parseProviders(envOrDefault("PROVIDERS", "anthropic=https://api.anthropic.com"))
+	if err != nil {
+		return config{}, fmt.Errorf("PROVIDERS: %w", err)
+	}
+
+	tokensPerMinute, err := strconv.Atoi(envOrDefault("TOKENS_PER_MINUTE", "20000"))
+	if err != nil || tokensPerMinute <= 0 {
+		return config{}, fmt.Errorf("TOKENS_PER_MINUTE must be a positive integer")
+	}
+
+	return config{
+		listenAddr:      envOrDefault("LISTEN_ADDR", "localhost:8080"),
+		providers:       providers,
+		tokensPerMinute: tokensPerMinute,
+	}, nil
+}
+
+// newGateway wires up the handler chain. Tests call it directly.
+func newGateway(cfg config) http.Handler {
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(req *httputil.ProxyRequest) {
-			req.SetURL(upstreamParsedURL)
+			// Choosing the provider happens in failoverTransport. Here we only
+			// drop Accept-Encoding so responses reach us uncompressed and we
+			// can read token usage. (Go's transport still uses gzip on the
+			// wire and decompresses it for us.)
+			req.Out.Header.Del("Accept-Encoding")
+		},
+		Transport:      newFailoverTransport(cfg.providers),
+		ModifyResponse: recordUsage,
+		ErrorHandler: func(writer http.ResponseWriter, request *http.Request, err error) {
+			log.Printf("proxy error: %v", err)
+			writeAPIError(writer, http.StatusBadGateway, "api_error", "no provider could serve the request")
 		},
 	}
 
+	limiter := newTokenLimiter(cfg.tokensPerMinute)
+
 	mux := http.NewServeMux()
-	mux.Handle("/v1/", logRequests(proxy))
-
-	log.Printf("gateway listening on %s, forwarding /v1/ to %s", listenAddr, upstreamParsedURL)
-	log.Fatal(http.ListenAndServe(listenAddr, mux))
+	mux.Handle("/v1/", logRequests(rateLimit(limiter, inspectRequest(proxy))))
+	return mux
 }
 
-// logRequests wraps a handler and logs method, path, status, and duration.
-func logRequests(nextHandler http.Handler) http.Handler {
-	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		start := time.Now()
-		rec := &statusRecorder{ResponseWriter: writer, status: http.StatusOK}
-		nextHandler.ServeHTTP(rec, request)
-		log.Printf("%s %s -> %d (%s)", request.Method, request.URL.Path, rec.status, time.Since(start).Round(time.Millisecond))
+// writeAPIError replies with an error in the same JSON shape Anthropic uses,
+// so clients and SDKs handle gateway errors the same way as provider errors.
+func writeAPIError(writer http.ResponseWriter, status int, errorType, message string) {
+	writer.Header().Set("Content-Type", "application/json")
+	writer.WriteHeader(status)
+	_ = json.NewEncoder(writer).Encode(map[string]any{
+		"type":  "error",
+		"error": map[string]string{"type": errorType, "message": message},
 	})
-}
-
-// statusRecorder captures the status code the proxy writes, so we can log it.
-type statusRecorder struct {
-	http.ResponseWriter
-	status int
-}
-
-func (s *statusRecorder) WriteHeader(code int) {
-	s.status = code
-	s.ResponseWriter.WriteHeader(code)
-}
-
-// Unwrap lets the proxy reach the original ResponseWriter, e.g. to flush
-// streamed responses immediately.
-func (s *statusRecorder) Unwrap() http.ResponseWriter {
-	return s.ResponseWriter
 }
 
 func envOrDefault(key, defaultVal string) string {
