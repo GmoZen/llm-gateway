@@ -36,11 +36,11 @@ func main() {
 }
 
 // logRequests wraps a handler and logs method, path, status, and duration.
-func logRequests(next http.Handler) http.Handler {
+func logRequests(nextHandler http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: writer, status: http.StatusOK}
-		next.ServeHTTP(rec, request)
+		nextHandler.ServeHTTP(rec, request)
 		log.Printf("%s %s -> %d (%s)", request.Method, request.URL.Path, rec.status, time.Since(start).Round(time.Millisecond))
 	})
 }
