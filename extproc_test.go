@@ -7,6 +7,7 @@ import (
 	"context"
 	"net"
 	"testing"
+	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	filterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
@@ -79,8 +80,20 @@ func (e *fakeEnvoy) responseHeaders(kv ...string) *extprocv3.ProcessingResponse 
 }
 
 func (e *fakeEnvoy) responseBody(body string) *extprocv3.ProcessingResponse {
+	return e.responseChunk(body, true)
+}
+
+// responseChunk sends one piece of a streamed response body.
+func (e *fakeEnvoy) responseChunk(chunk string, endOfStream bool) *extprocv3.ProcessingResponse {
 	return e.send(&extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseBody{
-		ResponseBody: &extprocv3.HttpBody{Body: []byte(body), EndOfStream: true}}})
+		ResponseBody: &extprocv3.HttpBody{Body: []byte(chunk), EndOfStream: endOfStream}}})
+}
+
+// isRateLimited reports whether a new request from apiKey would get a 429.
+func isRateLimited(t *testing.T, client extprocv3.ExternalProcessorClient, apiKey string) bool {
+	t.Helper()
+	reject := newRequest(t, client).requestHeaders("x-api-key", apiKey).GetImmediateResponse()
+	return reject.GetStatus().GetCode() == 429
 }
 
 // headerList builds Envoy's header format from "key", "value", ... pairs.
@@ -142,37 +155,79 @@ func TestRateLimitsByTokens(t *testing.T) {
 	}
 }
 
-func TestSkipsResponseBodyUnlessItHasUsage(t *testing.T) {
+func TestChoosesResponseBodyMode(t *testing.T) {
 	cases := []struct {
 		name, status, contentType string
-		wantBody                  bool
+		wantOverride              *filterv3.ProcessingMode_BodySendMode // nil: keep BUFFERED from envoy.yaml
 	}{
-		{"json success", "200", "application/json", true},
-		{"streamed", "200", "text/event-stream", false},
-		{"error", "503", "application/json", false},
+		{"json success", "200", "application/json", nil},
+		{"streamed success", "200", "text/event-stream", filterv3.ProcessingMode_STREAMED.Enum()},
+		{"json error", "503", "application/json", filterv3.ProcessingMode_NONE.Enum()},
+		{"streamed error", "529", "text/event-stream", filterv3.ProcessingMode_NONE.Enum()},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			envoy := newRequest(t, startExtProc(t, 1000))
 			envoy.requestHeaders("x-api-key", "key-a")
 
-			response := envoy.responseHeaders(":status", c.status, "content-type", c.contentType)
+			override := envoy.responseHeaders(":status", c.status, "content-type", c.contentType).GetModeOverride()
 
-			override := response.GetModeOverride()
-			skipped := override != nil && override.GetResponseBodyMode() == filterv3.ProcessingMode_NONE
-			if skipped == c.wantBody {
-				t.Errorf("body phase skipped = %v, want %v", skipped, !c.wantBody)
+			switch {
+			case c.wantOverride == nil && override != nil:
+				t.Errorf("got mode override %v, want none", override)
+			case c.wantOverride != nil && override.GetResponseBodyMode() != *c.wantOverride:
+				t.Errorf("response_body_mode = %v, want %v", override.GetResponseBodyMode(), *c.wantOverride)
 			}
 		})
 	}
 }
 
-func TestParseUsage(t *testing.T) {
-	got, ok := parseUsage([]byte(`{"usage":{"input_tokens":12,"output_tokens":34}}`))
-	if !ok || got.InputTokens != 12 || got.OutputTokens != 34 {
-		t.Errorf("got %+v, %v", got, ok)
+// A streamed response, as Anthropic sends it. Chunks below split it mid-line.
+const streamedResponse = "event: message_start\r\n" +
+	`data: {"type":"message_start","message":{"usage":{"input_tokens":80,"output_tokens":1}}}` + "\r\n\r\n" +
+	"event: content_block_delta\r\n" +
+	`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}` + "\r\n\r\n" +
+	"event: message_delta\r\n" +
+	`data: {"type":"message_delta","usage":{"output_tokens":40}}` + "\r\n\r\n" +
+	"event: message_stop\r\n" +
+	`data: {"type":"message_stop"}` + "\r\n\r\n"
+
+func TestRateLimitsStreamedResponses(t *testing.T) {
+	client := startExtProc(t, 100)
+	envoy := newRequest(t, client)
+	envoy.requestHeaders("x-api-key", "key-a")
+	envoy.responseHeaders(":status", "200", "content-type", "text/event-stream")
+
+	// 80 in + 40 out = 120 tokens, sent in uneven chunks.
+	for i := 0; i < len(streamedResponse); i += 37 {
+		end := min(i+37, len(streamedResponse))
+		envoy.responseChunk(streamedResponse[i:end], end == len(streamedResponse))
 	}
-	if _, ok := parseUsage([]byte(`{"input_tokens":5}`)); ok {
-		t.Error("a body without a usage object should report ok=false")
+
+	if !isRateLimited(t, client, "key-a") {
+		t.Error("want key-a rate limited after a 120-token stream with a budget of 100")
+	}
+}
+
+func TestChargesStreamThatEndsEarly(t *testing.T) {
+	client := startExtProc(t, 100)
+	envoy := newRequest(t, client)
+	envoy.requestHeaders("x-api-key", "key-a")
+	envoy.responseHeaders(":status", "200", "content-type", "text/event-stream")
+
+	// Only the first event arrives (120 input tokens), then the stream closes,
+	// as when a client disconnects mid-response.
+	envoy.responseChunk("event: message_start\n"+
+		`data: {"type":"message_start","message":{"usage":{"input_tokens":120,"output_tokens":1}}}`+"\n\n", false)
+	envoy.stream.CloseSend()
+
+	// The service charges when it sees the stream close, which happens in the
+	// background, so give it a moment.
+	deadline := time.Now().Add(2 * time.Second)
+	for !isRateLimited(t, client, "key-a") {
+		if time.Now().After(deadline) {
+			t.Fatal("tokens from a stream that ended early were never charged")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

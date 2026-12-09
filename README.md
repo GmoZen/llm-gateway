@@ -43,7 +43,8 @@ Envoy fails over to the real Anthropic API, which needs a real key.
 - Failover on errors: start the mock with FAIL_STATUS=503. Envoy retries the
   request on Anthropic, and its access log shows attempts=2.
 - Failover on connection failure: stop the mock.
-- Streaming: add "stream": true to the request body and use curl -N.
+- Streaming: add "stream": true to the request body and use curl -N. The reply
+  arrives word by word, and its tokens still count against the key's budget.
 - Envoy's admin page is at http://localhost:9901 (stats, clusters, config).
 
 The ext_proc service reads two settings from the environment:
@@ -57,7 +58,6 @@ The ext_proc tests act as Envoy over gRPC, so Envoy doesn't need to be running.
 
 ## Features to be implemented soon
 
-- Streamed responses aren't counted against the token budget yet.
 - Rate-limit budgets are kept in memory, so they reset on restart and aren't
   shared between instances.
 - Every provider must speak the Anthropic Messages API.

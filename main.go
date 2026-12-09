@@ -6,8 +6,9 @@
 // our answer before it continues. We use those phases to:
 //
 //   - request headers:  require x-api-key and check the key's token budget
-//   - request body:     read the model and whether the client wants streaming
-//   - response headers: read the status; skip the body phase if we won't need it
+//   - request body:     read the model
+//   - response headers: read the status and choose how to receive the body:
+//     whole (JSON), chunk by chunk (streamed), or not at all (errors)
 //   - response body:    read token usage and charge it to the key
 package main
 
