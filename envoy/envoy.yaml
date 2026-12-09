@@ -75,8 +75,8 @@ static_resources:
                       # Fail closed: if ext_proc is down, reject traffic rather
                       # than let it bypass auth and rate limiting.
                       failure_mode_allow: false
-                      # Lets ext_proc skip the response body phase per request
-                      # (e.g. for streamed responses).
+                      # Lets ext_proc change response_body_mode per request:
+                      # STREAMED for streamed responses, NONE for errors.
                       allow_mode_override: true
                       processing_mode:
                         request_header_mode: SEND

@@ -34,20 +34,21 @@ type requestState struct {
 	requestID    string // Envoy's x-request-id, also in Envoy's access log
 	apiKeyID     string // short fingerprint of the caller's API key, never the key itself
 	model        string
-	stream       bool
 	status       int
-	inputTokens  int
-	outputTokens int
+	streamed     bool           // the response is a stream of server-sent events
+	streamReader sseUsageReader // reads usage from a streamed response, chunk by chunk
+	used         usage
 	usageKnown   bool
+	charged      bool // used has been charged to the key's budget
 }
 
 func (state *requestState) String() string {
 	tokens := "-"
-	switch {
-	case state.usageKnown:
-		tokens = fmt.Sprintf("%d in/%d out", state.inputTokens, state.outputTokens)
-	case state.stream:
-		tokens = "untracked (streaming)"
+	if state.usageKnown {
+		tokens = fmt.Sprintf("%d in/%d out", state.used.InputTokens, state.used.OutputTokens)
+	}
+	if state.streamed {
+		tokens += " (streamed)"
 	}
 	return fmt.Sprintf("request_id=%s key=%s model=%s status=%d tokens=%s",
 		dashIfEmpty(state.requestID), dashIfEmpty(state.apiKeyID), dashIfEmpty(state.model), state.status, tokens)
@@ -64,7 +65,13 @@ func dashIfEmpty(s string) string {
 // in envoy.yaml's processing_mode and waits for our reply to each.
 func (s *extProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer) error {
 	state := &requestState{}
-	defer func() { log.Print(state) }()
+	defer func() {
+		// Normally usage is charged when the response ends. If the stream
+		// closed early (e.g. the client disconnected mid-stream), charge
+		// whatever usage we saw.
+		s.chargeUsage(state)
+		log.Print(state)
+	}()
 
 	for {
 		request, err := stream.Recv()
@@ -127,46 +134,71 @@ func (s *extProcServer) onRequestHeaders(state *requestState, headers *extprocv3
 	}
 }
 
-// onRequestBody reads the model and whether the client asked for streaming.
-// Envoy buffers the whole body before sending it (BUFFERED mode). Requests
-// without a body, like GET /v1/models, skip this phase.
+// onRequestBody reads the model. Envoy buffers the whole body before sending
+// it (BUFFERED mode). Requests without a body, like GET /v1/models, skip this
+// phase.
 func onRequestBody(state *requestState, body *extprocv3.HttpBody) *extprocv3.ProcessingResponse {
-	state.model, state.stream = parseRequestFields(body.GetBody())
+	state.model = parseModel(body.GetBody())
 	return &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_RequestBody{RequestBody: &extprocv3.BodyResponse{}},
 	}
 }
 
-// onResponseHeaders records the status. Only successful JSON responses carry
-// usage we count. For anything else, especially streamed responses (server-sent
-// events), which must reach the client as they arrive, we tell Envoy to skip
-// the response body phase so it doesn't buffer the body.
+// onResponseHeaders records the status and decides how Envoy should send us
+// the response body, based on what kind of response it is. (Changing the mode
+// per request requires allow_mode_override: true in envoy.yaml.)
 func onResponseHeaders(state *requestState, headers *extprocv3.HttpHeaders) *extprocv3.ProcessingResponse {
 	h := headerMap(headers.GetHeaders())
 	state.status, _ = strconv.Atoi(h[":status"])
+	contentType := h["content-type"]
 
 	response := &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_ResponseHeaders{ResponseHeaders: &extprocv3.HeadersResponse{}},
 	}
-	wantBody := state.status == 200 && strings.HasPrefix(h["content-type"], "application/json")
-	if !wantBody {
-		// Requires allow_mode_override: true in envoy.yaml.
+	switch {
+	case state.status == 200 && strings.HasPrefix(contentType, "application/json"):
+		// Keep the default (BUFFERED): we read usage from the complete body.
+
+	case state.status == 200 && strings.HasPrefix(contentType, "text/event-stream"):
+		// A streamed response must reach the client as it's generated, so
+		// instead of buffering, Envoy sends us each chunk as it arrives
+		// (STREAMED) and forwards it once we reply, which is quick since we
+		// only read it.
+		state.streamed = true
+		response.ModeOverride = &filterv3.ProcessingMode{ResponseBodyMode: filterv3.ProcessingMode_STREAMED}
+
+	default:
+		// Errors and other responses carry no usage: skip the body entirely.
 		response.ModeOverride = &filterv3.ProcessingMode{ResponseBodyMode: filterv3.ProcessingMode_NONE}
 	}
 	return response
 }
 
-// onResponseBody reads token usage and charges it to the caller's budget.
+// onResponseBody reads token usage. A JSON response arrives as one complete
+// body; a streamed one arrives as many chunks, the last marked end_of_stream.
 func (s *extProcServer) onResponseBody(state *requestState, body *extprocv3.HttpBody) *extprocv3.ProcessingResponse {
-	if used, ok := parseUsage(body.GetBody()); ok {
-		state.inputTokens = used.InputTokens
-		state.outputTokens = used.OutputTokens
-		state.usageKnown = true
-		s.limiter.charge(state.apiKeyID, used.InputTokens+used.OutputTokens)
+	if state.streamed {
+		state.streamReader.feed(body.GetBody())
+		state.used, state.usageKnown = state.streamReader.usage, state.streamReader.found
+	} else {
+		state.used, state.usageKnown = parseUsage(body.GetBody())
+	}
+
+	if body.GetEndOfStream() {
+		s.chargeUsage(state)
 	}
 	return &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_ResponseBody{ResponseBody: &extprocv3.BodyResponse{}},
 	}
+}
+
+// chargeUsage charges the request's tokens to its API key's budget, once.
+func (s *extProcServer) chargeUsage(state *requestState) {
+	if state.charged || !state.usageKnown {
+		return
+	}
+	state.charged = true
+	s.limiter.charge(state.apiKeyID, state.used.InputTokens+state.used.OutputTokens)
 }
 
 // rejectRequest tells Envoy to answer the client directly with an error in the
