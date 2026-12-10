@@ -12,19 +12,27 @@ import (
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	filterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
 // startExtProc runs the service on a random local port and returns a client.
 func startExtProc(t *testing.T, tokensPerMinute int) extprocv3.ExternalProcessorClient {
+	client, _ := startExtProcWithMetrics(t, tokensPerMinute)
+	return client
+}
+
+// startExtProcWithMetrics also returns the service's metrics.
+func startExtProcWithMetrics(t *testing.T, tokensPerMinute int) (extprocv3.ExternalProcessorClient, *metrics) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	metrics := newMetrics(prometheus.NewRegistry())
 	server := grpc.NewServer()
-	extprocv3.RegisterExternalProcessorServer(server, newExtProcServer(newTokenLimiter(tokensPerMinute)))
+	extprocv3.RegisterExternalProcessorServer(server, newExtProcServer(newTokenLimiter(tokensPerMinute), metrics))
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 
@@ -33,7 +41,7 @@ func startExtProc(t *testing.T, tokensPerMinute int) extprocv3.ExternalProcessor
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	return extprocv3.NewExternalProcessorClient(conn)
+	return extprocv3.NewExternalProcessorClient(conn), metrics
 }
 
 // fakeEnvoy is one HTTP request's ext_proc stream.
@@ -115,6 +123,7 @@ func fullRequest(t *testing.T, client extprocv3.ExternalProcessorClient, apiKey,
 	envoy.requestBody(`{"model":"test-model","messages":[]}`)
 	envoy.responseHeaders(":status", "200", "content-type", "application/json")
 	envoy.responseBody(`{"id":"msg_1","usage":` + usageJSON + `}`)
+	envoy.stream.CloseSend() // as Envoy does when the request is done
 }
 
 func TestRejectsMissingAPIKey(t *testing.T) {
