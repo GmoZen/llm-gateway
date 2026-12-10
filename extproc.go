@@ -21,10 +21,11 @@ import (
 type extProcServer struct {
 	extprocv3.UnimplementedExternalProcessorServer
 	limiter *tokenLimiter
+	metrics *metrics
 }
 
-func newExtProcServer(limiter *tokenLimiter) *extProcServer {
-	return &extProcServer{limiter: limiter}
+func newExtProcServer(limiter *tokenLimiter, metrics *metrics) *extProcServer {
+	return &extProcServer{limiter: limiter, metrics: metrics}
 }
 
 // requestState is what we learn about one HTTP request. Envoy opens one gRPC
@@ -70,6 +71,7 @@ func (s *extProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		// closed early (e.g. the client disconnected mid-stream), charge
 		// whatever usage we saw.
 		s.chargeUsage(state)
+		s.metrics.record(state)
 		log.Print(state)
 	}()
 

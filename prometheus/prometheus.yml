@@ -1,0 +1,19 @@
+# Prometheus collects ("scrapes") metrics from both parts of the gateway.
+#
+# Run: prometheus --config.file=prometheus/prometheus.yml --storage.tsdb.path=prometheus/data
+# Then open http://localhost:9090
+
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  # The Go ext_proc service: requests and tokens per API key and model.
+  - job_name: ext_proc
+    static_configs:
+      - targets: ["127.0.0.1:9100"]
+
+  # Envoy: latency, retries (failovers), requests per provider.
+  - job_name: envoy
+    metrics_path: /stats/prometheus
+    static_configs:
+      - targets: ["127.0.0.1:9901"]
