@@ -60,9 +60,9 @@ func main() {
 	log.Fatal(grpcServer.Serve(listener))
 }
 
-func envOrDefault(key, defaultVal string) string {
+func envOrDefault(key, defaultValue string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
 	}
-	return defaultVal
+	return defaultValue
 }
